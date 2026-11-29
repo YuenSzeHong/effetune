@@ -3,6 +3,17 @@ import { readRiffInfoTagsFromBlob } from '../../library/metadata/riff-info.js';
 import { decodeLegacyMetadataBytes, repairLegacyMetadataMojibake } from '../../library/metadata/text-encoding.js';
 import { isDsdSource } from './dsd-source.js';
 import { createTrackFromMetadata } from '../../library/metadata/metadata-mapper.js';
+import { createScoreTrackMetadata, isScoreFile } from '../../library/metadata/midi-metadata.js';
+
+const SCORE_METADATA_CACHE_LIMIT = 32;
+const scoreMetadataCache = new Map();
+const scoreMetadataKey = track => {
+  const file = track?.file;
+  if (file && typeof file === 'object') {
+    return `${file.name ?? ''}\0${file.size ?? ''}\0${file.lastModified ?? ''}`;
+  }
+  return `${track?.path ?? track?.name ?? ''}\0${track?.size ?? track?.byteLength ?? ''}`;
+};
 
 export const audioContextManagerMetadataMethods = {
   getMetadataRepairHints(referenceTexts = []) {
@@ -137,7 +148,9 @@ export const audioContextManagerMetadataMethods = {
       return;
     }
 
-    if (isFileObject(track.file)) {
+    if (isScoreFile(track.file?.name || track.name || track.path)) {
+      this.readScoreMetadata(track, currentIndex, metadataRequest);
+    } else if (isFileObject(track.file)) {
       this.readID3Tags(track.file, currentIndex, metadataRequest);
     } else if (this.shouldUseElectronFileRead(track.path) && window.electronAPI.readTrackTags) {
       this.readTrackTagsFromPath(track, currentIndex, metadataRequest);
@@ -240,6 +253,54 @@ export const audioContextManagerMetadataMethods = {
     } else {
       this.fallbackToMediaSession(currentIndex, metadataRequest);
     }
+  },
+
+  /**
+   * Read MIDI/MusicXML title and performer before playback starts, caching the
+   * result so selecting or replaying the same file does not parse it again.
+   */
+  readScoreMetadata(track, currentIndex, metadataRequest = null) {
+    const key = scoreMetadataKey(track);
+    let request = scoreMetadataCache.get(key);
+    if (!request) {
+      request = this.readScoreMetadataBytes(track).then(bytes => {
+        const fileName = track.file?.name || track.name || track.path || '';
+        return createScoreTrackMetadata({
+          fileName,
+          ext: fileName.split('.').at(-1)?.toLowerCase() ?? '',
+          size: bytes.byteLength,
+          relativePath: track.relativePath
+        }, bytes, Date.now(), this.getMetadataRepairHints?.(), null);
+      });
+      scoreMetadataCache.set(key, request);
+      if (scoreMetadataCache.size > SCORE_METADATA_CACHE_LIMIT) {
+        scoreMetadataCache.delete(scoreMetadataCache.keys().next().value);
+      }
+      request.catch(() => scoreMetadataCache.delete(key));
+    }
+    return request.then(metadata => {
+      if (!this.isMetadataRequestCurrent(metadataRequest, currentIndex)) return;
+      track.meta = { ...track.meta, title: metadata.title || track.meta?.title || '',
+        artist: metadata.artist || track.meta?.artist || '', album: metadata.album || track.meta?.album || '' };
+      const displayText = this.getDisplayTrackName(track);
+      const artworkUrl = this.getCurrentState()?.artworkUrl || '';
+      this.updateState({ currentTrackName: displayText, isTrackPresentationPending: false }, 'Score metadata loaded');
+      this.updateTrackNameDisplayText(displayText);
+      this.updateMediaSessionWithTags(track.meta.title, track.meta.artist, track.meta.album, artworkUrl);
+    }).catch(error => {
+      console.debug('Score metadata unavailable:', error);
+      if (this.isMetadataRequestCurrent(metadataRequest, currentIndex)) {
+        this.fallbackToMediaSession(currentIndex, metadataRequest);
+      }
+    });
+  },
+
+  async readScoreMetadataBytes(track) {
+    if (isFileObject(track.file)) return track.file.arrayBuffer();
+    if (isLocalFilePath(track.path) && typeof window !== 'undefined' && window.electronAPI?.readFileBytes) {
+      return window.electronAPI.readFileBytes(track.path);
+    }
+    throw new Error('Score file bytes are unavailable.');
   },
 
   /**
